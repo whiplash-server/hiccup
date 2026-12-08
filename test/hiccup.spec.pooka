@@ -1,0 +1,110 @@
+// SPDX-License-Identifier: Apache-2.0
+
+module hiccup_test
+
+import hiccup.{FieldError}
+import pooka/http
+import pooka/json.{JArray, JInt, JObject, JString}
+
+test "a problem response has the status, media type and standard members" {
+  let response = hiccup.respond(404, "No book has the id 7.")
+  assert response.status == 404
+  assert response.header("content-type") == Some("application/problem+json")
+  assert response.text() == Ok(
+    "{\"type\":\"about:blank\",\"title\":\"Not Found\",\"status\":404,\"detail\":\"No book has the id 7.\"}"
+  )
+}
+
+test "a bare problem says nothing beyond its status" {
+  let response = hiccup.bare(500)
+  assert response.text() == Ok(
+    "{\"type\":\"about:blank\",\"title\":\"Internal Server Error\",\"status\":500}"
+  )
+}
+
+test "an invalid request lists each field with a JSON pointer" {
+  let response = hiccup.invalid([
+    FieldError("#/title", "is required"),
+    FieldError("#/authors/0/name", "is too long"),
+  ])
+  assert response.status == 422
+  let assert Ok(problem) = hiccup.from_response(response)
+  assert problem.detail == Some("The request body is not valid.")
+  assert hiccup.errors(problem) == [
+    FieldError("#/title", "is required"),
+    FieldError("#/authors/0/name", "is too long"),
+  ]
+}
+
+test "a typed problem keeps its own members after the standard ones" {
+  let problem =
+  hiccup.problem(403)
+  |> hiccup.with_type(
+    "https://example.com/problems/out-of-credit",
+    "Out of credit"
+  )
+  |> hiccup.with_detail("Your balance is 30, but that costs 50.")
+  |> hiccup.with_instance("/accounts/12345/msgs/abc")
+  |> hiccup.with_member("balance", JInt(30))
+  |> hiccup.with_member("balance", JInt(25))
+  assert hiccup.to_json(problem) == JObject([
+    #("type", JString("https://example.com/problems/out-of-credit")),
+    #("title", JString("Out of credit")),
+    #("status", JInt(403)),
+    #("detail", JString("Your balance is 30, but that costs 50.")),
+    #("instance", JString("/accounts/12345/msgs/abc")),
+    #("balance", JInt(25)),
+  ])
+}
+
+test "members cannot overwrite the standard ones" {
+  let problem =
+  hiccup.problem(400)
+  |> hiccup.with_member("status", JInt(200))
+  |> hiccup.with_member("title", JString("All fine"))
+  assert problem == hiccup.problem(400)
+}
+
+test "a problem survives encoding and decoding" {
+  let problem =
+  hiccup.problem(409)
+  |> hiccup.with_detail("That title is taken.")
+  |> hiccup.with_errors([FieldError("#/title", "is taken")])
+  assert hiccup.decode(hiccup.encode(problem)) == Ok(problem)
+}
+
+test "decoding fills in a missing type and title, and refuses bad input" {
+  let assert Ok(problem) = hiccup.decode("{\"status\":429}")
+  assert problem.kind == "about:blank"
+  assert problem.title == "Too Many Requests"
+  assert hiccup.decode("{\"title\":\"No status\"}") == Error(
+    "A problem needs an integer status"
+  )
+  assert hiccup.decode("[1, 2]") == Error("A problem must be a JSON object")
+  let assert Error(_) = hiccup.decode("{")
+}
+
+test "only problem responses are read as problems" {
+  assert hiccup.from_response(http.text(404, "Not here")) == Error(
+    "The response is not application/problem+json"
+  )
+}
+
+test "errors skips entries that are not field errors" {
+  let problem =
+  hiccup.problem(422)
+  |> hiccup.with_member("errors", JArray([
+    JObject([#("pointer", JString("#/a")), #("detail", JString("bad"))]),
+    JString("not an object"),
+    JObject([#("pointer", JString("#/b"))]),
+  ]))
+  assert hiccup.errors(problem) == [FieldError("#/a", "bad")]
+  assert hiccup.errors(hiccup.problem(422)) == []
+}
+
+test "titles follow the standard phrases" {
+  assert hiccup.title(413) == "Content Too Large"
+  assert hiccup.title(422) == "Unprocessable Content"
+  assert hiccup.title(451) == "Unavailable For Legal Reasons"
+  assert hiccup.title(599) == "Error"
+}

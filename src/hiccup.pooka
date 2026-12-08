@@ -1,0 +1,357 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//// Hiccup sends HTTP errors in one shape: the problem details of RFC 9457.
+////
+//// A problem is a JSON object served as `application/problem+json`. It
+//// has a `type`, a `title` and the `status`, and may add a `detail`
+//// sentence, an `instance` naming this occurrence, and members of its
+//// own. For a request that failed validation, Hiccup adds an `errors`
+//// list that points at each bad field:
+////
+////     {"type":"about:blank","title":"Unprocessable Content","status":422,
+////      "detail":"The request body is not valid.",
+////      "errors":[{"pointer":"#/title","detail":"is required"}]}
+////
+//// Most errors need one call:
+////
+//// ```pooka
+//// module main
+////
+//// import hiccup
+////
+//// main() {
+////   let missing = hiccup.respond(404, "No book has the id 7.")
+////   assert missing.status == 404
+////   assert missing.header("content-type") == Some("application/problem+json")
+////
+////   let invalid = hiccup.invalid([hiccup.FieldError("#/title", "is required")])
+////   assert invalid.status == 422
+//// }
+//// ```
+////
+//// Build a `Problem` when you need more: a `type` URI of your own, an
+//// `instance`, or extra members. A client can read a problem back with
+//// `decode`.
+////
+//// ```pooka
+//// module main
+////
+//// import hiccup
+//// import pooka/json.{JInt}
+////
+//// main() {
+////   let problem =
+////     hiccup.problem(403)
+////     |> hiccup.with_type("https://example.com/problems/out-of-credit", "Out of credit")
+////     |> hiccup.with_detail("Your balance is 30, but that costs 50.")
+////     |> hiccup.with_member("balance", JInt(30))
+////   let text = hiccup.encode(problem)
+////   assert hiccup.decode(text) == Ok(problem)
+//// }
+//// ```
+
+module hiccup
+
+import pooka/bit_array
+import pooka/http
+import pooka/json.{JArray, JInt, JObject, JString, Json}
+import pooka/list
+
+/// One problem. `kind` is the `type` member: a URI naming the kind of
+/// problem, or `about:blank` when the status says enough. `members` are
+/// any extra members, in order.
+class Problem(
+  status: Int,
+  kind: String,
+  title: String,
+  detail: Option(String),
+  instance: Option(String),
+  members: List(#(String, Json))
+)
+
+/// One invalid value: where it is, as a JSON Pointer into the request
+/// body (`#/title`, `#/authors/0/name`), and what is wrong with it.
+class FieldError(pointer: String, detail: String)
+
+/// The media type of every problem response.
+media_type() -> String {
+  "application/problem+json"
+}
+
+/// A plain problem for `status`: type `about:blank`, and the status's
+/// usual phrase as its title.
+problem(status: Int) -> Problem {
+  Problem(status, "about:blank", title(status), None, None, [])
+}
+
+/// Name the kind of problem with a URI of your own and a title that
+/// stays the same for every occurrence of it.
+with_type(problem: Problem, kind: String, title: String) -> Problem {
+  Problem(
+    problem.status,
+    kind,
+    title,
+    problem.detail,
+    problem.instance,
+    problem.members
+  )
+}
+
+/// Add a sentence about this occurrence, for the person reading it.
+with_detail(problem: Problem, detail: String) -> Problem {
+  Problem(
+    problem.status,
+    problem.kind,
+    problem.title,
+    Some(detail),
+    problem.instance,
+    problem.members
+  )
+}
+
+/// Add a URI that names this occurrence, such as a log reference.
+with_instance(problem: Problem, instance: String) -> Problem {
+  Problem(
+    problem.status,
+    problem.kind,
+    problem.title,
+    problem.detail,
+    Some(instance),
+    problem.members
+  )
+}
+
+/// Add a member of your own. A member with the same name is replaced.
+/// The standard members cannot be replaced this way.
+with_member(problem: Problem, name: String, value: Json) -> Problem {
+  match list.contains(_standard(), name) {
+    True -> problem
+    False -> Problem(
+      problem.status,
+      problem.kind,
+      problem.title,
+      problem.detail,
+      problem.instance,
+      list.append(
+        list.filter(problem.members, fn(member) { member.0 != name }),
+        #(name, value)
+      )
+    )
+  }
+}
+
+/// List the invalid fields in an `errors` member.
+with_errors(problem: Problem, errors: List(FieldError)) -> Problem {
+  with_member(problem, "errors", JArray(list.map(errors, _field)))
+}
+
+/// The invalid fields in a problem's `errors` member. Entries that are not
+/// objects with a `pointer` and a `detail` are skipped.
+errors(problem: Problem) -> List(FieldError) {
+  match list.find(problem.members, fn(member) { member.0 == "errors" }) {
+    Some(#(_, JArray(items))) -> list.filter_map(items, fn(item) {
+      match #(_text(item, "pointer"), _text(item, "detail")) {
+        #(Some(pointer), Some(detail)) -> Some(FieldError(pointer, detail))
+        _ -> None
+      }
+    })
+    _ -> []
+  }
+}
+
+/// The problem as a JSON value: the standard members first, then the
+/// problem's own.
+to_json(problem: Problem) -> Json {
+  let standard = [
+    #("type", JString(problem.kind)),
+    #("title", JString(problem.title)),
+    #("status", JInt(problem.status)),
+  ]
+  let standard = match problem.detail {
+    Some(text) -> list.append(standard, #("detail", JString(text)))
+    None -> standard
+  }
+  let standard = match problem.instance {
+    Some(text) -> list.append(standard, #("instance", JString(text)))
+    None -> standard
+  }
+  JObject(list.concat(standard, problem.members))
+}
+
+/// The problem as JSON text.
+encode(problem: Problem) -> String {
+  json.encode(to_json(problem))
+}
+
+/// The problem as a response, with its status and media type.
+to_response(problem: Problem) -> http.Response {
+  http.Response(
+    problem.status,
+    [#("content-type", media_type())],
+    bit_array.from_string(encode(problem))
+  )
+}
+
+/// A problem response with a sentence for the client.
+respond(status: Int, detail: String) -> http.Response {
+  problem(status) |> with_detail(detail) |> to_response
+}
+
+/// A problem response with no detail, for when saying more would reveal
+/// something, as with an unexpected failure in production.
+bare(status: Int) -> http.Response {
+  to_response(problem(status))
+}
+
+/// A 422 response that lists every invalid field.
+invalid(errors: List(FieldError)) -> http.Response {
+  problem(422)
+  |> with_detail("The request body is not valid.")
+  |> with_errors(errors)
+  |> to_response
+}
+
+/// Read a problem from JSON text, as a client receives it. The `status`
+/// must be an integer. A missing `type` means `about:blank`, and a
+/// missing `title` is the status's usual phrase.
+decode(text: String) -> Result(Problem, String) {
+  match json.decode(text) {
+    Ok(JObject(entries)) -> _from_entries(entries)
+    Ok(_) -> Error("A problem must be a JSON object")
+    Error(problem) -> Error(json.describe(problem))
+  }
+}
+
+/// Read a problem from a response, if it is one.
+from_response(response: http.Response) -> Result(Problem, String) {
+  match response.header("content-type") {
+    Some(kind) if kind == media_type() -> match response.text() {
+      Ok(text) -> decode(text)
+      Error(_) -> Error("The problem is not valid UTF-8")
+    }
+    _ -> Error("The response is not " + media_type())
+  }
+}
+
+/// The usual phrase for an error status, from RFC 9110 and the RFCs that
+/// add statuses. Unknown statuses get `Error`.
+title(status: Int) -> String {
+  match status {
+    400 -> "Bad Request"
+    401 -> "Unauthorized"
+    402 -> "Payment Required"
+    403 -> "Forbidden"
+    404 -> "Not Found"
+    405 -> "Method Not Allowed"
+    406 -> "Not Acceptable"
+    407 -> "Proxy Authentication Required"
+    408 -> "Request Timeout"
+    409 -> "Conflict"
+    410 -> "Gone"
+    411 -> "Length Required"
+    412 -> "Precondition Failed"
+    413 -> "Content Too Large"
+    414 -> "URI Too Long"
+    415 -> "Unsupported Media Type"
+    416 -> "Range Not Satisfiable"
+    417 -> "Expectation Failed"
+    421 -> "Misdirected Request"
+    422 -> "Unprocessable Content"
+    423 -> "Locked"
+    424 -> "Failed Dependency"
+    425 -> "Too Early"
+    426 -> "Upgrade Required"
+    428 -> "Precondition Required"
+    429 -> "Too Many Requests"
+    431 -> "Request Header Fields Too Large"
+    451 -> "Unavailable For Legal Reasons"
+    500 -> "Internal Server Error"
+    501 -> "Not Implemented"
+    502 -> "Bad Gateway"
+    503 -> "Service Unavailable"
+    504 -> "Gateway Timeout"
+    505 -> "HTTP Version Not Supported"
+    506 -> "Variant Also Negotiates"
+    507 -> "Insufficient Storage"
+    508 -> "Loop Detected"
+    511 -> "Network Authentication Required"
+    _ -> "Error"
+  }
+}
+
+/// The JSON Schema of a problem object, for OpenAPI documents.
+schema() -> Json {
+  let text = JObject([#("type", JString("string"))])
+  JObject([
+    #("type", JString("object")),
+    #(
+      "required",
+      JArray([JString("type"), JString("title"), JString("status")])
+    ),
+    #("properties", JObject([
+      #("type", text),
+      #("title", text),
+      #("status", JObject([#("type", JString("integer"))])),
+      #("detail", text),
+      #("instance", text),
+      #("errors", JObject([
+        #("type", JString("array")),
+        #("items", JObject([
+          #("type", JString("object")),
+          #("required", JArray([JString("pointer"), JString("detail")])),
+          #("properties", JObject([#("pointer", text), #("detail", text)])),
+        ])),
+      ])),
+    ])),
+  ])
+}
+
+_standard() -> List(String) {
+  ["type", "title", "status", "detail", "instance"]
+}
+
+_field(error: FieldError) -> Json {
+  JObject([
+    #("pointer", JString(error.pointer)),
+    #("detail", JString(error.detail)),
+  ])
+}
+
+_text(value: Json, key: String) -> Option(String) {
+  match json.get(value, key) {
+    Some(found) -> json.as_string(found)
+    None -> None
+  }
+}
+
+_from_entries(entries: List(#(String, Json))) -> Result(Problem, String) {
+  let value = JObject(entries)
+  let status = match json.get(value, "status") {
+    Some(found) -> json.as_int(found)
+    None -> None
+  }
+  match status {
+    None -> Error("A problem needs an integer status")
+    Some(status) -> {
+      let kind = match _text(value, "type") {
+        Some(text) -> text
+        None -> "about:blank"
+      }
+      let heading = match _text(value, "title") {
+        Some(text) -> text
+        None -> title(status)
+      }
+      let members = list.filter(entries, fn(entry) {
+        !list.contains(_standard(), entry.0)
+      })
+      Ok(Problem(
+        status,
+        kind,
+        heading,
+        _text(value, "detail"),
+        _text(value, "instance"),
+        members
+      ))
+    }
+  }
+}
